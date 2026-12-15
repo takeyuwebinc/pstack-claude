@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Run the local checks for a pull request and, when every step passes, attach a
+# passing "signoff" commit status to HEAD with gh signoff. The main-branch
+# ruleset requires that status.
+#
+# The automated development agent runs this after pushing its branch and
+# commit. Run bin/agent-setup first on a fresh sandbox. Signoff only works on
+# a pushed commit.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+
+for tool in bash git bun node gh; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    printf 'failed: %s is missing (run bin/agent-setup)\n' "$tool"
+    exit 1
+  fi
+done
+
+failed=0
+step() {
+  local title=$1
+  shift
+  printf '\n== %s\n   %s\n' "$title" "$*"
+  if ! "$@"; then
+    failed=1
+    printf '   -> failed\n'
+  fi
+}
+
+install_dependencies() {
+  bun install --frozen-lockfile &&
+    bun install --frozen-lockfile --cwd plugins
+}
+
+release_base() {
+  local base
+  if ! base=$(git merge-base HEAD origin/main 2>/dev/null); then
+    echo "origin/main is missing; clone from GitHub before running bin/ci"
+    return 1
+  fi
+  bun tools/release.mjs check "$base"
+}
+
+step "Dependencies: root packages and Pi test copy" install_dependencies
+step "Checks: generated files and plugin invariants" bun tools/generate.mjs --check
+step "Checks: VERSION and CHANGES.md release headings" release_base
+# Raise the per-test timeout above bun's 5 s default: under CPU load on the
+# sandbox host, the root fixtures have taken 30 s.
+step "Tests: tool and invariant fixtures" \
+  bun test tests/*.test.mjs --only-failures --timeout 120000
+# The Pi suite has timing-sensitive waits capped at 4 s. Serial concurrency and
+# a couple of retries keep transient load spikes from failing a green commit.
+step "Tests: Pi extension" \
+  bun test tests/pi/ --only-failures --max-concurrency=1 --timeout 120000 --retry=2
+
+if [ "$failed" -eq 0 ]; then
+  # gh signoff reads the push destination (@{push}). Without an upstream branch
+  # it still works when push.default=current names the same remote branch; the
+  # environment avoids writing .git/config, which a sandbox may block.
+  step "Signoff: Ready for merge" env \
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.default GIT_CONFIG_VALUE_0=current \
+    gh signoff
+else
+  printf '\n== Signoff: Failed. Do not merge.\n   Fix the issues and try again.\n'
+fi
+exit "$failed"
