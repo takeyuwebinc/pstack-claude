@@ -1,0 +1,1 @@
+Add `bin/agent-setup` and `bin/ci` for the automated development agent's sandboxes. The setup installs pinned Bun and Node builds and the `gh-signoff` extension into a fresh Debian sandbox. The check installs locked dependencies, verifies generated files and release headings, runs the root and Pi test suites, and attaches a passing `signoff` status to a green commit.

@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Prepare a fresh Debian sandbox (no Ruby, Node, or compilers installed) to run
+# bin/ci. The automated development agent runs this once inside a fresh step
+# sandbox, right after cloning the repository. Not meant for local development
+# machines.
+#
+# Network needs: Debian apt, github.com, nodejs.org, and registry.npmjs.org,
+# all of which the sandboxes' default balanced policy already allows.
+set -euo pipefail
+cd "$(dirname "$0")/.." || exit 1
+
+BUN_VERSION="1.4.4"
+NODE_VERSION="24.22.3"
+
+case "$(uname -m)" in
+  x86_64)
+    BUN_ASSET="bun-linux-x64.zip"
+    BUN_SHA256="bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c"
+    NODE_ASSET="node-v${NODE_VERSION}-linux-x64.tar.gz"
+    NODE_SHA256="061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2"
+    ;;
+  aarch64|arm64)
+    BUN_ASSET="bun-linux-aarch64.zip"
+    BUN_SHA256="baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e"
+    NODE_ASSET="node-v${NODE_VERSION}-linux-arm64.tar.gz"
+    NODE_SHA256="261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8"
+    ;;
+  *)
+    echo "unsupported architecture: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+
+echo "== OS packages =="
+PACKAGES=()
+command -v curl >/dev/null || PACKAGES+=(curl)
+command -v unzip >/dev/null || PACKAGES+=(unzip)
+command -v git >/dev/null || PACKAGES+=(git)
+command -v tar >/dev/null || PACKAGES+=(tar)
+[ -s /etc/ssl/certs/ca-certificates.crt ] || PACKAGES+=(ca-certificates)
+if [ "${#PACKAGES[@]}" -gt 0 ]; then
+  # The sandbox may still be running its own first-boot apt-get. Wait up to 5 minutes.
+  for _ in $(seq 60); do sudo apt-get update -q && break; sleep 5; done
+  sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -q -y --no-install-recommends \
+    "${PACKAGES[@]}"
+fi
+
+TOOLS="$HOME/.local/share/pstack-ci"
+install -d -m 700 "$TOOLS"
+TMP=$(mktemp -d "$TOOLS/tmp.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+
+download() {
+  local url="$1" out="$2" sha256="$3"
+  curl --proto '=https' --tlsv1.2 --fail --no-progress-meter --show-error \
+    --location --retry 3 --output "$out" "$url"
+  printf '%s  %s\n' "$sha256" "$out" | sha256sum --check
+}
+
+link_into_path() {
+  sudo ln -sf "$2" "/usr/local/bin/$1"
+}
+
+echo "== Bun ${BUN_VERSION} and Node ${NODE_VERSION} =="
+if command -v bun >/dev/null && [ "$(bun --version 2>/dev/null || true)" = "$BUN_VERSION" ]; then
+  echo "bun ${BUN_VERSION} already present"
+else
+  download "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${BUN_ASSET}" \
+    "$TMP/$BUN_ASSET" "$BUN_SHA256"
+  rm -rf "$TOOLS/bun"
+  mkdir -p "$TOOLS/bun"
+  unzip -q "$TMP/$BUN_ASSET" -d "$TMP/bun"
+  install -m 755 "$TMP/bun/${BUN_ASSET%.zip}/bun" "$TOOLS/bun/bun"
+  link_into_path bun "$TOOLS/bun/bun"
+fi
+if command -v node >/dev/null && [ "$(node --version 2>/dev/null || true)" = "v${NODE_VERSION}" ]; then
+  echo "node v${NODE_VERSION} already present"
+else
+  download "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_ASSET}" \
+    "$TMP/$NODE_ASSET" "$NODE_SHA256"
+  rm -rf "$TOOLS/node"
+  mkdir -p "$TOOLS/node"
+  tar -xzf "$TMP/$NODE_ASSET" --strip-components=1 -C "$TOOLS/node"
+  link_into_path node "$TOOLS/node/bin/node"
+  link_into_path npm "$TOOLS/node/bin/npm"
+  link_into_path npx "$TOOLS/node/bin/npx"
+fi
+
+echo "== gh-signoff =="
+# gh extension install uses the GitHub API and fails when credentials are
+# missing or too narrow; fall back to a plain clone of the public repository.
+if ! gh extension list 2>/dev/null | grep -q 'gh-signoff'; then
+  gh extension install basecamp/gh-signoff ||
+    git clone -q --depth 1 https://github.com/basecamp/gh-signoff \
+      "${XDG_DATA_HOME:-$HOME/.local/share}/gh/extensions/gh-signoff"
+fi
+gh extension list | grep -q 'gh-signoff'
+
+bun --version; node --version; gh --version | head -1
+echo "== setup complete =="
